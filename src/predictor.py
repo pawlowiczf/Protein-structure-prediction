@@ -2,6 +2,12 @@
 
 from collections.abc import Callable
 from pathlib import Path
+from esm.models.esm3 import ESM3
+from esm.sdk.api import ESMProtein, GenerationConfig
+from huggingface_hub import login
+import shutil
+import subprocess
+import numpy as np
 
 import torch
 
@@ -11,6 +17,7 @@ AMINO_ACIDS = list("ACDEFGHIKLMNPQRSTVWY") + ["X", "PAD"]
 AA_TO_IDX = {aa: i for i, aa in enumerate(AMINO_ACIDS)}
 MAX_LENGTH = 1024
 BATCH_SIZE = 16
+MMSEQS_LOCAL = Path(__file__).resolve().parents[1] / "tools" / "mmseqs" / "bin" / "mmseqs"
 
 
 def encode_batch(
@@ -50,6 +57,110 @@ def dummy_model(tokens: torch.Tensor, mask: torch.Tensor) -> list[torch.Tensor]:
     coords = torch.randn(batch_size, length, 3) * 10
 
     return [coords[i][mask[i]] for i in range(batch_size)]
+
+
+def make_homology_model(
+    train_fasta_dir: str | Path,
+    train_pdb_dir: str | Path,
+    work_dir: str | Path = "/tmp/homology_mmseqs",
+) -> Callable[[torch.Tensor, torch.Tensor], list[torch.Tensor]]:
+    """Build a model_fn doing MMseqs2 template lookup."""
+    mmseqs = str(MMSEQS_LOCAL) if MMSEQS_LOCAL.exists() else shutil.which("mmseqs")
+    if mmseqs is None:
+        raise FileNotFoundError("mmseqs not found, run scripts/install_mmseqs.sh")
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    train_pdb_dir = Path(train_pdb_dir)
+
+    target_fa = work_dir / "targets.fasta"
+    with open(target_fa, "w") as f:
+        for fp in sorted(Path(train_fasta_dir).glob("*.fasta")):
+            for seq_id, seq in read_fasta(fp):
+                f.write(f">{seq_id}\n{seq}\n")
+
+    def read_ca(pdb_id: str) -> np.ndarray:
+        lines = (train_pdb_dir / f"{pdb_id}.pdb").read_text().splitlines()
+        return np.array(
+            [[float(l[30:38]), float(l[38:46]), float(l[46:54])]
+             for l in lines if l.startswith("ATOM") and l[12:16].strip() == "CA"]
+        )
+
+    def model_fn(tokens: torch.Tensor, mask: torch.Tensor) -> list[torch.Tensor]:
+        queries = []
+        for i in range(tokens.shape[0]):
+            idx = tokens[i][mask[i]].argmax(-1).tolist()
+            queries.append("".join(AMINO_ACIDS[j] for j in idx))
+        query_fa = work_dir / "queries.fasta"
+        query_fa.write_text("".join(f">q{i}\n{s}\n" for i, s in enumerate(queries)))
+
+        hits_tsv = work_dir / "hits.tsv"
+        subprocess.run(
+            [mmseqs, "easy-search", str(query_fa), str(target_fa), str(hits_tsv),
+             str(work_dir / "tmp"), "-s", "7.5",
+             "--format-output", "query,target,fident,bits,qstart,tstart,qaln,taln"],
+            check=True, capture_output=True,
+        )
+
+        best = {}
+        for line in hits_tsv.read_text().splitlines():
+            q, t, ident, bits, qstart, tstart, qaln, taln = line.split("\t")
+            key = (float(ident), float(bits))
+            if q not in best or key > best[q]["key"]:
+                best[q] = dict(target=t, key=key, qstart=int(qstart) - 1,
+                               tstart=int(tstart) - 1, qaln=qaln, taln=taln)
+
+        out = []
+        for i, seq in enumerate(queries):
+            L = len(seq)
+            ca = np.full((L, 3), np.nan)
+            hit = best.get(f"q{i}")
+            if hit is not None:
+                t_ca = read_ca(hit["target"])
+                qi, ti = hit["qstart"], hit["tstart"]
+                for qa, ta in zip(hit["qaln"], hit["taln"]):
+                    if qa != "-" and ta != "-" and qi < L and ti < len(t_ca):
+                        ca[qi] = t_ca[ti]
+                    qi += qa != "-"
+                    ti += ta != "-"
+            known = ~np.isnan(ca[:, 0])
+            if not known.any():
+                ca = np.arange(L)[:, None] * np.array([3.8, 0.0, 0.0])
+            else:
+                for d in range(3):
+                    ca[:, d] = np.interp(np.arange(L), np.flatnonzero(known), ca[known, d])
+            out.append(torch.tensor(ca, dtype=torch.float32))
+        return out
+
+    return model_fn
+
+
+def make_esm3_model(
+    num_steps: int = 8,
+    device: str | None = None,
+    hf_token: str | None = None,
+) -> Callable[[torch.Tensor, torch.Tensor], list[torch.Tensor]]:
+    """Build a model_fn using ESM-3 open."""
+    if hf_token:
+        login(token=hf_token)
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    model = ESM3.from_pretrained("esm3-open").to(device).to(dtype).eval()
+    CA = 1
+
+    def model_fn(tokens: torch.Tensor, mask: torch.Tensor) -> list[torch.Tensor]:
+        out = []
+        for i in range(tokens.shape[0]):
+            idx = tokens[i][mask[i]].argmax(-1).tolist()
+            seq = "".join(AMINO_ACIDS[j] for j in idx).replace("X", "_")
+            protein = model.generate(
+                ESMProtein(sequence=seq),
+                GenerationConfig(track="structure", num_steps=num_steps),
+            )
+            ca = protein.coordinates[:, CA, :].detach().float().cpu()
+            out.append(torch.nan_to_num(ca))
+        return out
+
+    return model_fn
 
 
 def predict_directory(
