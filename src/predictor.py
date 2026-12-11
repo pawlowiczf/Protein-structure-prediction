@@ -1,5 +1,6 @@
 """Sequence encoding and structure prediction pipeline."""
 
+import os
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -208,6 +209,8 @@ def make_colabfold_model(
              "--num-models", str(num_models), "--num-recycle", str(num_recycle),
              "--msa-mode", msa_mode],
             check=True,
+            # Jupyter sets MPLBACKEND to its inline backend, which ColabFold's own env doesn't have
+            env={**os.environ, "MPLBACKEND": "Agg"},
         )
 
         out = []
@@ -240,6 +243,12 @@ def predict_directory(
     records = []
     for fp in fasta_files:
         records.extend(read_fasta(fp))
+
+    # Resume an interrupted run: skip proteins that already have a prediction
+    done = {seq_id for seq_id, _ in records if (out_dir / f"{seq_id}.pdb").exists()}
+    if done:
+        print(f"Skipping {len(done)} existing predictions in {out_dir}")
+    records = [r for r in records if r[0] not in done]
 
     if seed is not None:
         torch.manual_seed(seed)
