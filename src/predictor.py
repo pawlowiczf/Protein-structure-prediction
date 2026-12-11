@@ -1,15 +1,15 @@
 """Sequence encoding and structure prediction pipeline."""
 
+import shutil
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
+
+import numpy as np
+import torch
 from esm.models.esm3 import ESM3
 from esm.sdk.api import ESMProtein, GenerationConfig
 from huggingface_hub import login
-import shutil
-import subprocess
-import numpy as np
-
-import torch
 
 from structure_io import read_fasta, write_pdb
 
@@ -17,7 +17,27 @@ AMINO_ACIDS = list("ACDEFGHIKLMNPQRSTVWY") + ["X", "PAD"]
 AA_TO_IDX = {aa: i for i, aa in enumerate(AMINO_ACIDS)}
 MAX_LENGTH = 1024
 BATCH_SIZE = 16
-MMSEQS_LOCAL = Path(__file__).resolve().parents[1] / "tools" / "mmseqs" / "bin" / "mmseqs"
+TOOLS_DIR = Path(__file__).resolve().parents[1] / "tools"
+MMSEQS_LOCAL = TOOLS_DIR / "mmseqs" / "bin" / "mmseqs"
+COLABFOLD_LOCAL = TOOLS_DIR / "localcolabfold" / ".pixi" / "envs" / "default" / "bin" / "colabfold_batch"
+
+
+def decode_sequences(tokens: torch.Tensor, mask: torch.Tensor) -> list[str]:
+    """Turn one-hot tokens back into amino-acid strings (inverse of encode_batch)."""
+    sequences = []
+    for i in range(tokens.shape[0]):
+        idx = tokens[i][mask[i]].argmax(-1).tolist()
+        sequences.append("".join(AMINO_ACIDS[j] for j in idx))
+    return sequences
+
+
+def read_ca(pdb_path: str | Path) -> np.ndarray:
+    """Read CA coordinates from a PDB file as an (L, 3) array."""
+    lines = Path(pdb_path).read_text().splitlines()
+    return np.array(
+        [[float(l[30:38]), float(l[38:46]), float(l[46:54])]
+         for l in lines if l.startswith("ATOM") and l[12:16].strip() == "CA"]
+    )
 
 
 def encode_batch(
@@ -59,6 +79,12 @@ def dummy_model(tokens: torch.Tensor, mask: torch.Tensor) -> list[torch.Tensor]:
     return [coords[i][mask[i]] for i in range(batch_size)]
 
 
+def constant_model(tokens: torch.Tensor, mask: torch.Tensor) -> list[torch.Tensor]:
+    """Baseline predictor placing CA atoms on a straight line, 3.8 A apart."""
+    step = torch.tensor([3.8, 0.0, 0.0])
+    return [torch.arange(int(m.sum()))[:, None] * step for m in mask]
+
+
 def make_homology_model(
     train_fasta_dir: str | Path,
     train_pdb_dir: str | Path,
@@ -78,18 +104,8 @@ def make_homology_model(
             for seq_id, seq in read_fasta(fp):
                 f.write(f">{seq_id}\n{seq}\n")
 
-    def read_ca(pdb_id: str) -> np.ndarray:
-        lines = (train_pdb_dir / f"{pdb_id}.pdb").read_text().splitlines()
-        return np.array(
-            [[float(l[30:38]), float(l[38:46]), float(l[46:54])]
-             for l in lines if l.startswith("ATOM") and l[12:16].strip() == "CA"]
-        )
-
     def model_fn(tokens: torch.Tensor, mask: torch.Tensor) -> list[torch.Tensor]:
-        queries = []
-        for i in range(tokens.shape[0]):
-            idx = tokens[i][mask[i]].argmax(-1).tolist()
-            queries.append("".join(AMINO_ACIDS[j] for j in idx))
+        queries = decode_sequences(tokens, mask)
         query_fa = work_dir / "queries.fasta"
         query_fa.write_text("".join(f">q{i}\n{s}\n" for i, s in enumerate(queries)))
 
@@ -115,7 +131,7 @@ def make_homology_model(
             ca = np.full((L, 3), np.nan)
             hit = best.get(f"q{i}")
             if hit is not None:
-                t_ca = read_ca(hit["target"])
+                t_ca = read_ca(train_pdb_dir / f"{hit['target']}.pdb")
                 qi, ti = hit["qstart"], hit["tstart"]
                 for qa, ta in zip(hit["qaln"], hit["taln"]):
                     if qa != "-" and ta != "-" and qi < L and ti < len(t_ca):
@@ -149,15 +165,55 @@ def make_esm3_model(
 
     def model_fn(tokens: torch.Tensor, mask: torch.Tensor) -> list[torch.Tensor]:
         out = []
-        for i in range(tokens.shape[0]):
-            idx = tokens[i][mask[i]].argmax(-1).tolist()
-            seq = "".join(AMINO_ACIDS[j] for j in idx).replace("X", "_")
+        for seq in decode_sequences(tokens, mask):
+            seq = seq.replace("X", "_")
             protein = model.generate(
                 ESMProtein(sequence=seq),
                 GenerationConfig(track="structure", num_steps=num_steps),
             )
             ca = protein.coordinates[:, CA, :].detach().float().cpu()
             out.append(torch.nan_to_num(ca))
+        return out
+
+    return model_fn
+
+
+def make_colabfold_model(
+    work_dir: str | Path = "/tmp/colabfold",
+    num_models: int = 1,
+    num_recycle: int = 3,
+    msa_mode: str = "mmseqs2_uniref_env",
+) -> Callable[[torch.Tensor, torch.Tensor], list[torch.Tensor]]:
+    """Build a model_fn running LocalColabFold (AlphaFold2) and keeping the top-ranked model.
+
+    msa_mode="mmseqs2_uniref_env" sends sequences to the public ColabFold MSA server;
+    use "single_sequence" to stay offline (faster, less accurate).
+    """
+    colabfold = str(COLABFOLD_LOCAL) if COLABFOLD_LOCAL.exists() else shutil.which("colabfold_batch")
+    if colabfold is None:
+        raise FileNotFoundError("colabfold_batch not found, run scripts/install_colabfold.sh")
+    work_dir = Path(work_dir)
+
+    def model_fn(tokens: torch.Tensor, mask: torch.Tensor) -> list[torch.Tensor]:
+        queries = decode_sequences(tokens, mask)
+        out_dir = work_dir / "out"
+        # colabfold skips jobs it has already finished, and job names repeat between batches
+        shutil.rmtree(out_dir, ignore_errors=True)
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+        query_fa = work_dir / "queries.fasta"
+        query_fa.write_text("".join(f">q{i}\n{s}\n" for i, s in enumerate(queries)))
+        subprocess.run(
+            [colabfold, str(query_fa), str(out_dir),
+             "--num-models", str(num_models), "--num-recycle", str(num_recycle),
+             "--msa-mode", msa_mode],
+            check=True,
+        )
+
+        out = []
+        for i in range(len(queries)):
+            best_pdb = next(out_dir.glob(f"q{i}_unrelaxed_rank_001*.pdb"))
+            out.append(torch.tensor(read_ca(best_pdb), dtype=torch.float32))
         return out
 
     return model_fn
